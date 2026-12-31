@@ -156,7 +156,55 @@ fn under(folder: &str, pins: &[String]) -> String {
     folder.into()
 }
 
+/// Kısayolun gösterdiği yerel yol, dosyanın kendisinden okunur (MS-SHLLINK biçimi).
+/// Kabuğa sorulmaz: internet kısayolu okurken kabuk açılışta eski Internet Explorer kütüphanelerini (mshtml, urlmon) yüklüyordu.
 fn target(link: &str) -> Option<String> {
+    link_path(&std::fs::read(link).ok()?)
+}
+
+fn link_path(b: &[u8]) -> Option<String> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize);
+    let u32_at = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize);
+    if u32_at(0)? != 0x4C {
+        return None; // kısayol değil
+    }
+    let flags = u32_at(0x14)?;
+    let mut at = 0x4C;
+    if flags & 0x1 != 0 {
+        at += 2 + u16_at(at)?; // hedefin kabuk kimliği; atlanır
+    }
+    if flags & 0x2 == 0 {
+        return None; // yerel yol yok (internet adresi, özel klasör)
+    }
+    let info = b.get(at..at + u32_at(at)?)?;
+    let field = |n: usize| Some(u32::from_le_bytes(info.get(n..n + 4)?.try_into().ok()?) as usize);
+    if field(8)? & 0x1 == 0 {
+        return None; // ağ yolu
+    }
+    let wide = |from: usize| {
+        let units: Vec<u16> = info.get(from..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
+        Some(String::from_utf16_lossy(&units))
+    };
+    let narrow = |from: usize| ansi(info.get(from..)?.split(|c| *c == 0).next()?);
+    // Yeni kısayollarda yolun Unicode yazılışı da var
+    let (base, suffix) = if field(4)? >= 0x24 { (wide(field(0x1C)?)?, wide(field(0x20)?)?) } else { (narrow(field(0x10)?)?, narrow(field(0x18)?)?) };
+    let path = if suffix.is_empty() { base } else { format!("{}\\{suffix}", base.trim_end_matches('\\')) };
+    path.contains(":\\").then_some(path)
+}
+
+/// Sistemin kod sayfasıyla yazılmış yol (Türkçe Windows'ta 1254).
+fn ansi(bytes: &[u8]) -> Option<String> {
+    if bytes.is_ascii() {
+        return Some(String::from_utf8_lossy(bytes).into());
+    }
+    use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+    let mut out = vec![0u16; bytes.len()];
+    let n = unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, Some(&mut out)) };
+    (n > 0).then(|| String::from_utf16_lossy(&out[..n as usize]))
+}
+
+#[cfg(test)]
+fn shell_target(link: &str) -> Option<String> {
     unsafe {
         let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         l.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(link), STGM_READ).ok()?;
@@ -1059,5 +1107,67 @@ mod tests {
         assert_eq!(under("E:\\ORNEK", &pins), "E:\\ORNEK");
         assert_eq!(under("E:\\ORNEKİM\\x\\y", &pins), "E:\\ORNEKİM\\x\\y");
         assert_eq!(under("C:\\şü", &pins), "C:\\şü");
+    }
+
+    /// En küçük kısayol: başlık, yol bilgisi (eski ya da Unicode düzen).
+    fn link(base: &str, unicode: bool) -> Vec<u8> {
+        let mut b = vec![0u8; 0x4C];
+        b[0] = 0x4C;
+        b[0x14] = 0x2; // yol bilgisi var, kabuk kimliği yok
+        let head = if unicode { 0x24 } else { 0x1C };
+        let mut info = vec![0u8; head];
+        let put = |info: &mut Vec<u8>, at: usize, v: usize| info[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+        put(&mut info, 4, head);
+        put(&mut info, 8, 1);
+        let ansi_at = info.len();
+        info.extend(base.bytes().filter(u8::is_ascii));
+        info.push(0);
+        let suffix_at = info.len();
+        info.push(0);
+        put(&mut info, 0x10, ansi_at);
+        put(&mut info, 0x18, suffix_at);
+        if unicode {
+            let wide_at = info.len();
+            info.extend(base.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+            let wide_suffix = info.len();
+            info.extend([0, 0]);
+            put(&mut info, 0x1C, wide_at);
+            put(&mut info, 0x20, wide_suffix);
+        }
+        let size = info.len();
+        put(&mut info, 0, size);
+        b.extend(info);
+        b
+    }
+
+    #[test]
+    fn shortcut_files() {
+        assert_eq!(link_path(&link("C:\\Users\\a\\rapor.txt", false)).as_deref(), Some("C:\\Users\\a\\rapor.txt"));
+        assert_eq!(link_path(&link("D:\\Proje\\şema.png", true)).as_deref(), Some("D:\\Proje\\şema.png"));
+        let mut web = link("C:\\x", false);
+        web[0x14] = 0; // yerel yolu olmayan (internet) kısayolu
+        assert_eq!(link_path(&web), None);
+        assert_eq!(link_path(b"not a link"), None);
+        assert_eq!(link_path(&link("C:\\x", false)[..0x50]), None); // yarım dosya taşmasın
+    }
+
+    /// Bu bilgisayarın son kullanılanlarında kabukla aynı sonucu veriyor mu? (elle: cargo test -- --ignored)
+    #[test]
+    #[ignore]
+    fn same_as_shell() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let place = std::env::var("APPDATA").unwrap() + "\\Microsoft\\Windows\\Recent";
+        let (mut same, mut differ) = (0, vec![]);
+        for e in std::fs::read_dir(place).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "lnk")) {
+            let p = e.path().to_string_lossy().to_string();
+            let (ours, theirs) = (target(&p), shell_target(&p).filter(|t| t.contains(":\\")));
+            if ours.as_deref().map(str::to_lowercase) == theirs.as_deref().map(str::to_lowercase) {
+                same += 1;
+            } else {
+                differ.push((p.rsplit('\\').next().unwrap().to_string(), ours, theirs));
+            }
+        }
+        println!("aynı: {same}, farklı: {}", differ.len());
+        differ.iter().for_each(|d| println!("  {d:?}"));
     }
 }
